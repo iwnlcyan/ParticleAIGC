@@ -1,0 +1,253 @@
+// Particle motion for point clouds, driven by one main control: a flow velocity.
+//   speed 0  -> calm: particles ease back to their home position and only shimmer slightly
+//   speed >0 -> particles accelerate towards the flow velocity (+ swirl that grows with speed),
+//               fade out as they travel and reappear at home, so the scene streams but persists
+// Optional extra blocks (VFX Graph style: Force, Add/Set Velocity, Drag, Turbulence, Attractor,
+// Return Home, Limit Speed) are applied after the flow, in order.
+// Runs once per particle per frame; the vertex shader only reads offset + visibility.
+
+#pragma kernel Clear
+#pragma kernel Step
+
+#define MAX_BLOCKS 16
+#define BLOCK_FORCE 0
+#define BLOCK_ADD_VELOCITY 1
+#define BLOCK_SET_VELOCITY 2
+#define BLOCK_LINEAR_DRAG 3
+#define BLOCK_TURBULENCE 4
+#define BLOCK_ATTRACTOR 5
+#define BLOCK_RETURN_HOME 6
+#define BLOCK_LIMIT_SPEED 7
+
+struct PointData { float3 position; uint rgba; };
+// swing = turbulence layer: half offset.xyz + half velocity.xyz, separate from the flow
+struct MotionState { float3 offset; float3 velocity; float spawnAge; float visible; uint3 swing; };   // 44 bytes
+
+StructuredBuffer<PointData> _Points;
+RWStructuredBuffer<MotionState> _State;
+
+uint _Count;
+float4x4 _ObjectToWorld;
+float _SimTime;
+float _DeltaTime;
+float4 _Flow;        // flow velocity (world, m/s), speed
+float4 _FlowParams;  // response (1/s), speed variation, -, turbulence frequency (1/m)
+float4 _Calm;        // calm weight 0..1, return stiffness (1/s^2), return damping (1/s), idle force (m/s^2)
+float4 _Travel;      // travel distance (m), travel variation, fade-in time (s), fade-out start (fraction)
+float _TurbulenceSpeed;
+float4 _Swing;           // push (m/s^2), stiffness (1/s^2), damping (1/s), max offset (m)
+float4 _SwingDirection;  // push direction (world, zero = swing in place), random-push ratio
+float4 _SwingGust;       // gust strength, frequency (Hz), 1/wavelength (1/m), -
+float4 _SwingShape;      // anchor height (m), ground mobility, per-particle variation, in-place pattern scroll (m)
+float4 _SwingTravel;     // how far the swing pattern has travelled along the wind (world, m)
+int _BlockCount;
+float4 _Block0[MAX_BLOCKS];   // type, relative (0/1), randomness, -
+float4 _Block1[MAX_BLOCKS];
+float4 _Block2[MAX_BLOCKS];
+
+uint Pcg(uint v)
+{
+    uint state = v * 747796405u + 2891336453u;
+    uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+    return (word >> 22u) ^ word;
+}
+float ToUnit(uint h) { return h * (1.0 / 4294967295.0); }
+float Rand(uint i, uint salt) { return ToUnit(Pcg(i * 9781u + salt * 6271u + 1u)); }
+float Hash1(int x) { return ToUnit(Pcg(asuint(x))); }
+float Hash3(int3 c) { return ToUnit(Pcg(asuint(c.x) + Pcg(asuint(c.y) + Pcg(asuint(c.z))))); }
+uint PackHalf2(float a, float b) { return f32tof16(a) | (f32tof16(b) << 16); }
+float2 UnpackHalf2(uint v) { return float2(f16tof32(v & 0xffffu), f16tof32(v >> 16)); }
+
+float Noise1(float x)
+{
+    float i = floor(x);
+    float f = x - i;
+    float u = f * f * (3.0 - 2.0 * f);
+    int ii = (int)i;
+    return lerp(Hash1(ii), Hash1(ii + 1), u);
+}
+
+float Noise3(float3 p)
+{
+    float3 i = floor(p);
+    float3 f = p - i;
+    float3 u = f * f * (3.0 - 2.0 * f);
+    int3 c = (int3)i;
+    return lerp(lerp(lerp(Hash3(c), Hash3(c + int3(1, 0, 0)), u.x),
+                     lerp(Hash3(c + int3(0, 1, 0)), Hash3(c + int3(1, 1, 0)), u.x), u.y),
+                lerp(lerp(Hash3(c + int3(0, 0, 1)), Hash3(c + int3(1, 0, 1)), u.x),
+                     lerp(Hash3(c + int3(0, 1, 1)), Hash3(c + int3(1, 1, 1)), u.x), u.y), u.z);
+}
+
+// smooth random vector field in [-1, 1]^3, 1-3 octaves
+float3 NoiseVector(float3 p, int octaves)
+{
+    float3 sum = 0;
+    float amp = 1.0, norm = 0.0;
+    for (int o = 0; o < 3; o++)
+    {
+        if (o >= octaves)
+            break;
+        sum += amp * float3(Noise3(p), Noise3(p + 17.3), Noise3(p + 41.7));
+        norm += amp;
+        amp *= 0.5;
+        p *= 2.03;
+    }
+    return (sum / norm) * 2.0 - 1.0;
+}
+
+[numthreads(64, 1, 1)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= _Count)
+        return;
+    MotionState s;
+    s.offset = 0;
+    s.velocity = 0;
+    s.spawnAge = 1e4;      // long since (re)appearing: fully faded in
+    s.visible = 1.0;
+    s.swing = uint3(0u, 0u, 0u);
+    _State[id.x] = s;
+}
+
+void ApplyBlocks(uint i, float3 pos, float3 offset, float mask, float dt, inout float3 vel)
+{
+    for (int k = 0; k < _BlockCount; k++)
+    {
+        int type = (int)_Block0[k].x;
+        bool relative = _Block0[k].y > 0.5;
+        float r = lerp(1.0 - _Block0[k].z, 1.0, Rand(i, 10u + (uint)k));
+        float4 b1 = _Block1[k];
+        float4 b2 = _Block2[k];
+
+        if (type == BLOCK_FORCE)
+        {
+            if (relative)
+                vel += (b1.xyz * r * mask - vel) * saturate(b1.w * dt);
+            else
+                vel += b1.xyz * (r * mask * dt);
+        }
+        else if (type == BLOCK_ADD_VELOCITY)              // per frame at 60 fps
+            vel += b1.xyz * (r * mask * dt * 60.0);
+        else if (type == BLOCK_SET_VELOCITY)
+            vel = lerp(vel, b1.xyz * r, mask);
+        else if (type == BLOCK_LINEAR_DRAG)
+            vel *= 1.0 / (1.0 + b1.w * dt);
+        else if (type == BLOCK_TURBULENCE)
+        {
+            float3 n = NoiseVector(pos * b1.x + _SimTime * b1.z * float3(0.31, 0.53, 0.17), (int)b1.y) * (b1.w * r * mask);
+            if (relative)
+                vel += (n - vel) * saturate(b2.x * dt);
+            else
+                vel += n * dt;
+        }
+        else if (type == BLOCK_ATTRACTOR)
+        {
+            float3 d = b1.xyz - pos;
+            float dist = length(d);
+            float falloff = b2.x > 0.0 ? saturate(1.0 - dist / b2.x) : 1.0;
+            vel += d / max(dist, 1e-3) * (b1.w * r * mask * falloff * dt);
+        }
+        else if (type == BLOCK_RETURN_HOME)
+            vel += (-offset * b1.w - vel * b2.x) * dt;
+        else if (type == BLOCK_LIMIT_SPEED)
+        {
+            float speed = length(vel);
+            if (speed > b1.w)
+                vel *= b1.w / speed;
+        }
+    }
+}
+
+[numthreads(64, 1, 1)]
+void Step(uint3 id : SV_DispatchThreadID)
+{
+    uint i = id.x;
+    if (i >= _Count)
+        return;
+
+    PointData p = _Points[i];
+    MotionState s = _State[i];
+    float3 offset = s.offset;
+    float3 vel = s.velocity;
+    float dt = _DeltaTime;
+
+    float3 home = mul(_ObjectToWorld, float4(p.position, 1.0)).xyz;
+    float3 pos = home + offset;
+    float mask = (p.rgba >> 24) / 255.0;              // baked per-point weight (255 = full)
+    float calm = _Calm.x;
+
+    float3 shimmer = 0;
+    if (calm > 0.0 && _Calm.w > 0.0)
+        shimmer = NoiseVector(pos * _FlowParams.w + _SimTime * _TurbulenceSpeed * float3(0.31, 0.53, 0.17), 2);
+
+    // flowing: ease the velocity towards the flow (each particle a bit different)
+    float3 target = _Flow.xyz * (lerp(1.0 - _FlowParams.y, 1.0, Rand(i, 1u)) * mask);
+    float3 dvFlow = (target - vel) * saturate(_FlowParams.x * dt);
+    // calm: spring back home (critically damped) + a tiny shimmer
+    float3 aCalm = -offset * _Calm.y - vel * _Calm.z + shimmer * (_Calm.w * mask);
+    vel += dvFlow * (1.0 - calm) + aCalm * (dt * calm);
+
+    ApplyBlocks(i, pos, offset, mask, dt, vel);
+
+    // turbulence: gusts push each particle, a damped spring swings it back. Kept separate from
+    // the flow, so swinging never changes how far a particle has travelled.
+    float2 sa = UnpackHalf2(s.swing.x), sb = UnpackHalf2(s.swing.y), sc = UnpackHalf2(s.swing.z);
+    float3 swingOffset = float3(sa.x, sa.y, sb.x);
+    float3 swingVelocity = float3(sb.y, sc.x, sc.y);
+    float3 push = 0;
+    if (_Swing.x > 0.0)
+    {
+        // anchored near the ground (local y = height above ground), plus per-particle variety
+        float heightFactor = lerp(_SwingShape.y, 1.0, smoothstep(0.0, _SwingShape.x, p.position.y));
+        float mobility = mask * heightFactor * lerp(1.0 - _SwingShape.z, 1.0, Rand(i, 3u));
+        float3 dir = _SwingDirection.xyz;
+        bool directional = dot(dir, dir) > 0.5;       // zero Direction = swing in place
+        // gust fronts sweep along the direction; with no direction, patches get gusts at different times
+        float gustPhase = _SimTime * _SwingGust.y;
+        if (directional)
+            gustPhase -= dot(home, dir) * _SwingGust.z;
+        else
+            gustPhase += Noise3(home * _SwingGust.z + 5.1) * 3.0;
+        float gust = 1.0 + _SwingGust.x * (2.0 * Noise1(gustPhase) - 1.0);
+        // smooth noise, so neighbouring particles swing together. Each axis scrolls its own way,
+        // which keeps the pattern changing without any overall travel direction.
+        float3 q = (home - _SwingTravel.xyz) * _FlowParams.w;
+        float evolve = _SwingShape.w * _FlowParams.w;
+        float3 randomPush = float3(Noise3(q + evolve * float3(0.71, 0.0, 0.71)),
+                                   Noise3(q + 17.3 + evolve * float3(-0.71, 0.71, 0.0)),
+                                   Noise3(q + 41.7 + evolve * float3(0.0, -0.71, -0.71))) * 2.0 - 1.0;
+        randomPush *= _SwingDirection.w;
+        push = (directional ? dir * gust + randomPush : randomPush * gust) * (_Swing.x * mobility);
+    }
+    swingVelocity += (push - _Swing.y * swingOffset - _Swing.z * swingVelocity) * dt;
+    swingOffset += swingVelocity * dt;
+    float swingLength = length(swingOffset);
+    if (swingLength > _Swing.w)
+    {
+        swingOffset *= _Swing.w / swingLength;
+        swingVelocity *= 0.5;
+    }
+    s.swing = uint3(PackHalf2(swingOffset.x, swingOffset.y),
+                    PackHalf2(swingOffset.z, swingVelocity.x),
+                    PackHalf2(swingVelocity.y, swingVelocity.z));
+
+    offset += vel * dt;
+    s.spawnAge = min(s.spawnAge + dt, 1e4);
+
+    // travelled far enough: reappear at home and fade in
+    float travel = _Travel.x * lerp(1.0 - _Travel.y, 1.0, Rand(i, 2u));
+    float dist = length(offset);
+    if (dist > travel)
+    {
+        offset = 0;
+        vel = target;
+        s.spawnAge = 0;
+        dist = 0;
+    }
+
+    s.offset = offset;
+    s.velocity = vel;
+    s.visible = saturate(s.spawnAge / max(_Travel.z, 1e-3)) * (1.0 - smoothstep(_Travel.w, 1.0, dist / travel));
+    _State[i] = s;
+}
